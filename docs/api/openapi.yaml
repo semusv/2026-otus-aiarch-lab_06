@@ -1,0 +1,406 @@
+openapi: 3.0.3
+info:
+  title: AI Assistant for MDG - Duplicate Check API
+  description: |
+    Локальный AI-сервис для проверки дубликатов материалов.
+    Сервис развёрнут on‑prem, все данные остаются внутри периметра.
+    Все внутренние вызовы защищены mTLS.
+  version: 1.0.0
+  contact:
+    name: MDG Architecture Team
+  license:
+    name: Proprietary
+
+servers:
+  - url: https://ai-mdg.internal.company.com/api/v1
+    description: Production (on‑prem, mTLS enforced)
+  - url: https://ai-mdg-test.internal.company.com/api/v1
+    description: Test environment (mTLS enforced)
+
+paths:
+  /ai/get_duplicates:
+    post:
+      summary: Проверка на дубликаты при создании материала
+      description: |
+        По текстовому описанию материала возвращает список семантически похожих
+        материалов с оценкой схожести и рекомендацией. Поддерживает кэширование,
+        идемпотентность и fallback-режимы.
+      operationId: checkDuplicates
+      tags:
+        - Duplicate Detection
+      parameters:
+        - name: X-Idempotency-Key
+          in: header
+          schema:
+            type: string
+            format: uuid
+          required: true
+          description: |
+            Уникальный ключ идемпотентности (UUID). При повторной отправке того же ключа
+            в течение 24 часов сервер вернёт кэшированный результат без повторного выполнения пайплайна.
+        - name: X-Trace-Id
+          in: header
+          schema:
+            type: string
+            format: uuid
+          required: false
+          description: |
+            Сквозной идентификатор запроса для трассировки. Генерируется клиентом
+            или присваивается Gateway'ем.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DuplicateCheckRequest'
+            examples:
+              typical:
+                summary: Типовой запрос
+                value:
+                  query: "Шуруп DIN 912 M6x20 оцинкованный"
+                  top_k: 10
+                  similarity_threshold: 0.7
+                  include_summary: true
+              minimal:
+                summary: Только обязательное поле
+                value:
+                  query: "Подшипник 6204 2RS"
+      responses:
+        '200':
+          description: Успешный ответ (результат проверки)
+          headers:
+            X-Trace-Id:
+              schema:
+                type: string
+                format: uuid
+              description: Сквозной идентификатор трассировки ответа
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DuplicateCheckResponse'
+              examples:
+                ok:
+                  summary: Найдены дубликаты
+                  value:
+                    status: ok
+                    trace_id: "3f9a2b7c-8d4e-4f6a-9b2c-1a2b3c4d5e6f"
+                    cache_hit: false
+                    recommendation: "Наиболее вероятный дубликат: Шуруп DIN 912 M6x20 цинк (ID 12345). Рекомендуется использовать существующий материал."
+                    duplicates:
+                      - material_id: "12345"
+                        material_name: "Шуруп DIN 912 M6x20 цинк"
+                        similarity_score: 0.94
+                        description: "DIN 912 M6x20, цинковое покрытие"
+                    processing_time_ms: 1245
+                cached:
+                  summary: Ответ из кэша
+                  value:
+                    status: cached
+                    trace_id: "7c8d9e0f-1a2b-3c4d-5e6f-7a8b9c0d1e2f"
+                    cache_hit: true
+                    recommendation: "Наиболее вероятный дубликат: Шуруп DIN 912 M6x20 цинк (ID 12345)."
+                    duplicates:
+                      - material_id: "12345"
+                        material_name: "Шуруп DIN 912 M6x20 цинк"
+                        similarity_score: 0.94
+                        description: "DIN 912 M6x20, цинковое покрытие"
+                    processing_time_ms: 45
+                empty:
+                  summary: Дубликаты не найдены
+                  value:
+                    status: empty
+                    trace_id: "4b3c2d1e-5f6a-4b7c-8d9e-0f1e2d3c4b5a"
+                    cache_hit: false
+                    recommendation: null
+                    duplicates: []
+                    processing_time_ms: 450
+                degraded:
+                  summary: Частичный успех (LLM недоступна)
+                  value:
+                    status: degraded
+                    trace_id: "5a4b3c2d-1e2f-3a4b-5c6d-7e8f9a0b1c2d"
+                    cache_hit: false
+                    fallback_reason: llm_timeout
+                    recommendation: null
+                    duplicates:
+                      - material_id: "12345"
+                        material_name: "Шуруп DIN 912 M6x20 цинк"
+                        similarity_score: 0.94
+                        description: "DIN 912 M6x20, цинковое покрытие"
+                    processing_time_ms: 980
+        '400':
+          description: Некорректный запрос
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                missing_query:
+                  summary: Обязательное поле отсутствует
+                  value:
+                    error: "VALIDATION_FAILED"
+                    message: "Field 'query' is required and must be at least 3 characters"
+                    trace_id: "6b7c8d9e-0f1a-4b2c-3d4e-5f6a7b8c9d0e"
+                    details:
+                      field: "query"
+                      constraint: "minLength"
+                      minimum: 3
+                invalid_threshold:
+                  summary: Некорректное значение порога
+                  value:
+                    error: "VALIDATION_FAILED"
+                    message: "Field 'similarity_threshold' must be between 0.0 and 1.0"
+                    trace_id: "7c8d9e0f-1a2b-3c4d-5e6f-7a8b9c0d1e2f"
+                    details:
+                      field: "similarity_threshold"
+                      constraint: "range"
+                      minimum: 0.0
+                      maximum: 1.0
+                query_too_long:
+                  summary: Слишком длинный запрос
+                  value:
+                    error: "VALIDATION_FAILED"
+                    message: "Field 'query' must not exceed 2000 characters"
+                    trace_id: "8d9e0f1a-2b3c-4d5e-6f7a-8b9c0d1e2f3a"
+                    details:
+                      field: "query"
+                      constraint: "maxLength"
+                      maximum: 2000
+        '401':
+          description: Неавторизованный запрос
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                missing_key:
+                  summary: Отсутствует API-ключ
+                  value:
+                    error: "AUTH_MISSING"
+                    message: "Missing X-API-Key header"
+                    trace_id: "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"
+                invalid_key:
+                  summary: Недействительный API-ключ
+                  value:
+                    error: "AUTH_INVALID"
+                    message: "Invalid or expired API key"
+                    trace_id: "b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e"
+        '429':
+          description: Превышен лимит запросов (rate-limit на Gateway)
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Рекомендуемое время ожидания в секундах перед повторным запросом
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error: "RATE_LIMIT_EXCEEDED"
+                message: "Too many requests. Retry after 60 seconds."
+                trace_id: "c3d4e5f6-a7b8-4c9d-0e1f-2a3b4c5d6e7f"
+                details:
+                  retry_after_seconds: 60
+                  limit: 100
+                  window: "60s"
+        '500':
+          description: Внутренняя ошибка сервера
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                internal_error:
+                  summary: Непредвиденная ошибка
+                  value:
+                    error: "INTERNAL_ERROR"
+                    message: "An unexpected error occurred. Please try again later."
+                    trace_id: "d4e5f6a7-b8c9-4d0e-1f2a-3b4c5d6e7f8a"
+                db_error:
+                  summary: Ошибка базы данных
+                  value:
+                    error: "DATABASE_ERROR"
+                    message: "Failed to log query result. The search result is still valid."
+                    trace_id: "e5f6a7b8-c9d0-4e1f-2a3b-4c5d6e7f8a9b"
+        '503':
+          description: Сервис временно недоступен
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                embedding_unavailable:
+                  summary: Embedding-модель недоступна
+                  value:
+                    error: "SERVICE_UNAVAILABLE"
+                    message: "Embedding service is temporarily unavailable. Unable to process search."
+                    trace_id: "f6a7b8c9-d0e1-4f2a-3b4c-5d6e7f8a9b0c"
+                    details:
+                      unavailable_component: "embedding_service"
+                qdrant_unavailable:
+                  summary: Векторная БД недоступна
+                  value:
+                    error: "SERVICE_UNAVAILABLE"
+                    message: "Vector database is temporarily unavailable. Unable to search for duplicates."
+                    trace_id: "a7b8c9d0-e1f2-4a3b-4c5d-6e7f8a9b0c1d"
+                    details:
+                      unavailable_component: "vector_db"
+
+components:
+  schemas:
+    DuplicateCheckRequest:
+      type: object
+      required:
+        - query
+      properties:
+        query:
+          type: string
+          minLength: 3
+          maxLength: 2000
+          description: "Текстовое описание материала для проверки на дубликаты."
+          example: "Шуруп DIN 912 M6x20 оцинкованный"
+        top_k:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 10
+          description: "Максимальное количество возвращаемых дубликатов."
+        similarity_threshold:
+          type: number
+          format: float
+          minimum: 0.0
+          maximum: 1.0
+          default: 0.7
+          description: "Минимальный порог схожести (cosine similarity)."
+        include_summary:
+          type: boolean
+          default: true
+          description: "Генерировать ли текстовую рекомендацию через LLM."
+        metadata_filters:
+          type: object
+          additionalProperties:
+            type: string
+          description: "Фильтры по метаданным материала (категория, единица измерения, статус)."
+          example:
+            material_type: "fastener"
+            category: "screws"
+            unit: "шт"
+
+    DuplicateCheckResponse:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [ok, cached, empty, degraded]
+          description: |
+            - `ok` – успешное выполнение, дубликаты найдены (или нет), LLM отработала.
+            - `cached` – ответ возвращён из Redis без повторного выполнения пайплайна.
+            - `empty` – Qdrant не вернул кандидатов выше порога.
+            - `degraded` – дубликаты найдены, но LLM недоступна (нет текстовой рекомендации).
+        trace_id:
+          type: string
+          format: uuid
+          description: "Сквозной идентификатор запроса."
+        cache_hit:
+          type: boolean
+          description: "true, если ответ был взят из кэша"
+          example: false
+        recommendation:
+          type: string
+          nullable: true
+          description: |
+            Текстовая рекомендация от LLM.
+            - При `status: ok` / `cached` — сгенерированный текст (если `include_summary=true`).
+            - При `status: empty` / `degraded` — null (фронтенд показывает заглушку).
+        duplicates:
+          type: array
+          items:
+            $ref: '#/components/schemas/MaterialDuplicate'
+          maxItems: 50
+          description: "Список похожих материалов, отсортированный по убыванию `similarity_score`. Ограничен значением `top_k` из запроса (макс. 50)."
+        processing_time_ms:
+          type: integer
+          description: "Общее время обработки запроса в миллисекундах."
+          example: 1245
+        fallback_reason:
+          type: string
+          nullable: true
+          enum: [llm_timeout, llm_error, vector_db_unavailable]
+          description: "Причина деградированного ответа (заполняется при status: degraded)."
+
+    MaterialDuplicate:
+      type: object
+      properties:
+        material_id:
+          type: string
+          description: "Идентификатор материала в ERP/MDG."
+          example: "MAT-0045912"
+        material_name:
+          type: string
+          description: "Наименование материала."
+          example: "Шуруп DIN 912 M6x20 цинк"
+        similarity_score:
+          type: number
+          format: float
+          minimum: 0.0
+          maximum: 1.0
+          description: "Финальная оценка схожести (с учётом бизнес-правил и cosine similarity)."
+          example: 0.914
+        description:
+          type: string
+          description: "Краткое описание материала (из справочника)."
+          example: "DIN 912 M6x20, цинковое покрытие"
+      required:
+        - material_id
+        - similarity_score
+
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+          description: "Машинный код ошибки для программной обработки."
+          enum:
+            - VALIDATION_FAILED
+            - AUTH_MISSING
+            - AUTH_INVALID
+            - RATE_LIMIT_EXCEEDED
+            - INTERNAL_ERROR
+            - DATABASE_ERROR
+            - SERVICE_UNAVAILABLE
+        message:
+          type: string
+          description: "Человекочитаемое описание ошибки."
+          example: "Field 'query' is required"
+        trace_id:
+          type: string
+          format: uuid
+          description: "Идентификатор запроса для трассировки и диагностики."
+        details:
+          type: object
+          description: "Дополнительные сведения об ошибке (зависит от контекста)."
+          additionalProperties: true
+          example:
+            retry_after_seconds: 60
+            unavailable_component: "embedding_service"
+      required:
+        - error
+        - message
+        - trace_id
+
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: |
+        API-ключ для авторизации сервис-ту-сервис.
+        Транспортное шифрование и взаимная аутентификация обеспечиваются mTLS на уровне ingress/gateway.
+
+security:
+  - ApiKeyAuth: []
+
+tags:
+  - name: Duplicate Detection
+    description: "Операции проверки на дубликаты материалов при создании."
